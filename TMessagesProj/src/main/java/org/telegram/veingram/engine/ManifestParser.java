@@ -25,6 +25,11 @@ public final class ManifestParser {
     private ManifestParser() {
     }
 
+    /** Ids a third-party plugin may not take (Veingram's and Telegram's own namespaces). */
+    public static boolean isReserved(String id) {
+        return id.equals("veingram") || id.startsWith("veingram.") || id.startsWith("org.telegram.");
+    }
+
     public static PluginManifest parse(byte[] json) throws PackageException {
         if (json.length > MAX_MANIFEST_BYTES) {
             throw bad("manifest.json is larger than " + MAX_MANIFEST_BYTES + " bytes");
@@ -43,6 +48,9 @@ public final class ManifestParser {
         String id = string(o, "id", true, 100);
         if (!ID.matcher(id).matches()) {
             throw bad("id '" + id + "' is not a reverse-domain id in lower case, e.g. com.example.tools");
+        }
+        if (isReserved(id)) {
+            throw bad("id '" + id + "' is reserved for Veingram's own code");
         }
         String name = string(o, "name", true, 60);
         String version = string(o, "version", true, 32);

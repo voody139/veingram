@@ -42,7 +42,7 @@ public class PluginSessionTest {
     @Before
     public void setUp() throws Exception {
         assumeNotNull(System.getProperty("veingram.jslib"));
-        perms = new PermissionTable("veingram.builtin");
+        perms = new PermissionTable("veingram:builtin");
         hooks = new HookRegistry(perms);
         ui = new UiRegistry();
         dir = Files.createTempDirectory("vgsession").toFile();
@@ -61,7 +61,7 @@ public class PluginSessionTest {
         c.pluginId = "p.test";
         c.entrySource = source;
         c.callTimeoutMs = 150;
-        session = new PluginSession(c, FACTORY, perms, hooks, ui, new PluginStorage(dir), (id, why) -> failure.set(why));
+        session = new PluginSession(c, FACTORY, perms, hooks, ui, new PluginStorage(dir), (id, why, idle) -> failure.set(why));
         String error = session.start();
         assertNull(error, error);
         return session;
@@ -180,5 +180,57 @@ public class PluginSessionTest {
         c.entrySource = "function (";
         session = new PluginSession(c, FACTORY, perms, hooks, ui, new PluginStorage(dir), null);
         assertNotNull(session.start());
+    }
+
+    @Test
+    public void hooksPerPluginAreCappedAndIdsAreNotReused() {
+        PluginSession s = start("var n = 0; try { for (var i = 0; i < 100; i++) { vg.on('onMessageReceived', function () {}); n++; } }"
+                + " catch (e) { vg.log('info', n + ' ' + e.message); }", "message.read");
+        assertTrue(s.logLines().get(0), s.logLines().get(0).startsWith("info: " + PluginSession.MAX_HOOKS + " "));
+        assertEquals(PluginSession.MAX_HOOKS, hooks.getRegistrations(HookType.MESSAGE_RECEIVED).size());
+    }
+
+    @Test
+    public void logLevelMustBeKnown() {
+        PluginSession s = start("try { vg.log('x'.repeat(100000), 'm'); } catch (e) { vg.log('warn', 'refused'); }");
+        assertEquals(java.util.Collections.singletonList("warn: refused"), s.logLines());
+    }
+
+    @Test
+    public void toolbarEntriesNeedTheToolbarPermission() {
+        PluginSession s = start("try { vg.registerMenuAction({id: 't', title: 'T', target: 'toolbar', onClick: function () {}}); }"
+                + " catch (e) { vg.log('info', e.message); }", "ui.menu");
+        assertTrue(s.logLines().get(0), s.logLines().get(0).contains("ui.toolbar"));
+        assertTrue(ui.list("toolbar").isEmpty());
+    }
+
+    @Test
+    public void stoppingAnOldSessionLeavesTheNewOnesRegistrationsAlone() {
+        String js = "vg.on('onMessageReceived', function () {});"
+                + "vg.registerMenuAction({id: 'm', title: 'M', target: 'chat', onClick: function () {}});";
+        PluginSession old = start(js, "message.read", "ui.menu");
+        PluginSession.Config c = new PluginSession.Config();
+        c.pluginId = "p.test";
+        c.entrySource = js;
+        PluginSession fresh = new PluginSession(c, FACTORY, perms, hooks, ui, new PluginStorage(dir), null);
+        assertNull(fresh.start());
+        assertEquals(2, hooks.getRegistrations(HookType.MESSAGE_RECEIVED).size());
+        old.stop();
+        assertEquals(1, hooks.getRegistrations(HookType.MESSAGE_RECEIVED).size());
+        assertEquals(1, ui.list("chat").size());
+        fresh.stop();
+        assertEquals(0, ui.list("chat").size());
+    }
+
+    @Test
+    public void stoppedSessionRefusesLateRegistrations() throws Exception {
+        PluginSession s = start("", "storage.local");
+        s.stop();
+        try {
+            s.call("storage.set".getBytes(), "{\"key\":\"k\",\"value\":\"1\"}".getBytes());
+            org.junit.Assert.fail();
+        } catch (IllegalStateException expected) {
+        }
+        assertNull(new PluginStorage(dir).get("k"));
     }
 }

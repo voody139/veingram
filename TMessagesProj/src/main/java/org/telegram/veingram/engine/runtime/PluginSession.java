@@ -30,8 +30,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class PluginSession implements NativeRuntime.Host {
 
     public interface FailureListener {
-        void onSessionFailed(String pluginId, String reason);
+        /**
+         * The session ended without being stopped. `whileIdle`: its sandbox went away between calls (the system often
+         * kills a background process for memory), as opposed to failing during one of the plugin's calls.
+         */
+        void onSessionFailed(String pluginId, String reason, boolean whileIdle);
     }
+
+    public static final int MAX_HOOKS = 64;
+    private static final java.util.Set<String> LOG_LEVELS = new java.util.HashSet<>(
+            java.util.Arrays.asList("debug", "info", "warn", "error"));
 
     public static final class Config {
         public String pluginId;
@@ -46,7 +54,7 @@ public final class PluginSession implements NativeRuntime.Host {
         public JsonObject settings = new JsonObject();
     }
 
-    /** The sandbox protocol carries a script in one message (Frame.MAX_FRAME_BYTES); UTF-8 may take 3 bytes a char. */
+    /** The sandbox protocol carries a script in one frame (Frame.MAX_FRAME_BYTES); UTF-8 may take 3 bytes a char. */
     public static final int MAX_ENTRY_CHARS = 80_000;
 
     private static final Gson GSON = new Gson();
@@ -58,7 +66,9 @@ public final class PluginSession implements NativeRuntime.Host {
     private final PluginStorage storage;
     private final FailureListener listener;
     private final AtomicBoolean failed = new AtomicBoolean();
+    /** Guarded by itself, with `closed`: nothing is registered once the session is stopped or failed. */
     private final Map<Integer, HookRegistry.Registration> registrations = new HashMap<>();
+    private boolean closed;
     private final List<String> logLines = new ArrayList<>();
     private final RuntimeFactory factory;
     private volatile JsRuntime runtime;
@@ -105,6 +115,7 @@ public final class PluginSession implements NativeRuntime.Host {
             return failureReason;
         }
         runtime = rt;
+        rt.setDeathListener(() -> fail("the sandbox process ended", true));
         NativeRuntime.Result r = rt.load(Prelude.source(config.apiVersion), "veingram:prelude", config.loadTimeoutMs);
         if (!r.ok()) {
             return fail("prelude: " + r.message);
@@ -142,6 +153,7 @@ public final class PluginSession implements NativeRuntime.Host {
 
     /** Removes everything the plugin registered and frees its runtime. */
     public void stop() {
+        failed.set(true); // a stopped session never reports a failure, and refuses what its script still asks
         removeRegistrations();
         JsRuntime rt = runtime;
         runtime = null;
@@ -165,6 +177,9 @@ public final class PluginSession implements NativeRuntime.Host {
         switch (method) {
             case "log": {
                 String level = str(args, "level");
+                if (!LOG_LEVELS.contains(level)) {
+                    throw new IllegalArgumentException("log level is debug, info, warn or error");
+                }
                 String message = str(args, "message");
                 if (message.length() > 2000) {
                     message = message.substring(0, 2000);
@@ -184,9 +199,18 @@ public final class PluginSession implements NativeRuntime.Host {
                 }
                 int id = args.get("id").getAsInt();
                 HookFilter filter = JsonFilter.parse(args.get("filter"));
-                HookRegistry.Registration reg = hooks.register(type, config.pluginId, args.get("priority").getAsInt(),
-                        filter, event -> dispatch(id, event), config.handlerBudgetMs);
                 synchronized (registrations) {
+                    if (closed) {
+                        throw new IllegalStateException("the plugin is stopping");
+                    }
+                    if (registrations.containsKey(id)) {
+                        throw new IllegalArgumentException("handler " + id + " is already registered");
+                    }
+                    if (registrations.size() >= MAX_HOOKS) {
+                        throw new IllegalArgumentException("a plugin can register at most " + MAX_HOOKS + " handlers");
+                    }
+                    HookRegistry.Registration reg = hooks.register(type, config.pluginId,
+                            args.get("priority").getAsInt(), filter, event -> dispatch(id, event), config.handlerBudgetMs);
                     registrations.put(id, reg);
                 }
                 return null;
@@ -202,12 +226,16 @@ public final class PluginSession implements NativeRuntime.Host {
                 return null;
             }
             case "ui.menu.register":
-                require("ui.menu");
-                ui.register(config.pluginId, args);
+                require(UiRegistry.permissionFor(str(args, "target")));
+                synchronized (registrations) {
+                    if (closed) {
+                        throw new IllegalStateException("the plugin is stopping");
+                    }
+                    ui.register(config.pluginId, this, args);
+                }
                 return null;
             case "ui.menu.unregister":
-                require("ui.menu");
-                ui.unregister(config.pluginId, str(args, "id"));
+                ui.unregister(config.pluginId, this, str(args, "id"));
                 return null;
             case "storage.get": {
                 require("storage.local");
@@ -236,6 +264,9 @@ public final class PluginSession implements NativeRuntime.Host {
     }
 
     private void require(String permission) {
+        if (failed.get()) {
+            throw new IllegalStateException("the plugin is stopping");
+        }
         if (!permissions.has(config.pluginId, permission)) {
             throw new SecurityException(config.pluginId + " does not hold '" + permission + "'");
         }
@@ -326,6 +357,10 @@ public final class PluginSession implements NativeRuntime.Host {
     }
 
     private String fail(String reason) {
+        return fail(reason, false);
+    }
+
+    private String fail(String reason, boolean whileIdle) {
         if (failed.compareAndSet(false, true)) {
             failureReason = reason;
             removeRegistrations();
@@ -334,17 +369,21 @@ public final class PluginSession implements NativeRuntime.Host {
                 rt.close();
             }
             if (listener != null) {
-                listener.onSessionFailed(config.pluginId, reason);
+                listener.onSessionFailed(config.pluginId, reason, whileIdle);
             }
         }
         return reason;
     }
 
+    /** Only this session's own registrations: a newer session of the same plugin may already be running. */
     private void removeRegistrations() {
-        hooks.unregisterOwner(config.pluginId);
-        ui.unregisterOwner(config.pluginId);
         synchronized (registrations) {
+            closed = true;
+            for (HookRegistry.Registration reg : registrations.values()) {
+                reg.unregister();
+            }
             registrations.clear();
+            ui.unregisterSession(this);
         }
     }
 }

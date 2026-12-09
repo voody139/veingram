@@ -13,7 +13,11 @@
   messages, recovery in a fresh process.
 - PluginEngine: install disabled, grant subset of the manifest, persistence across restarts, update with automatic
   rollback, permission drift on update, dependencies, conflicts, storage separation, uninstall cleanup, crash restart
-  (3 in 10 min, then disabled), a start that killed the app twice is not retried, tampered signature refused.
+  (3 in 10 min, then disabled), a sandbox killed between calls restarted at once, a start that killed the app twice
+  is not retried, tampered signature refused, reserved ids refused.
+- Fixes from an independent review: reserved ids / built-in owner, per-plugin hook cap, log level allow-list,
+  per-target menu permissions, per-session clean-up, prompt detection of idle deaths, bounded hook queue, 32 KB Binder
+  pieces, host-time cap, robust binding teardown.
 
 ## IMPLEMENTED, NOT VERIFIED (no Android SDK/NDK here)
 

@@ -25,6 +25,21 @@ public final class UiRegistry {
     public static final Set<String> TARGETS = Collections.unmodifiableSet(new HashSet<>(
             Arrays.asList("message", "chat", "profile", "main", "settings", "toolbar")));
     public static final int MAX_ACTIONS_PER_PLUGIN = 32;
+
+    /** The permission an entry in `target` needs. @throws IllegalArgumentException unknown target. */
+    public static String permissionFor(String target) {
+        if (!TARGETS.contains(target)) {
+            throw new IllegalArgumentException("unknown menu target '" + target + "'");
+        }
+        switch (target) {
+            case "toolbar":
+                return "ui.toolbar";
+            case "settings":
+                return "ui.settings";
+            default:
+                return "ui.menu";
+        }
+    }
     private static final Pattern ID = Pattern.compile("^[a-zA-Z0-9_.-]{1,64}$");
 
     public static final class MenuAction {
@@ -34,9 +49,12 @@ public final class UiRegistry {
         public final String icon;
         public final String target;
         public final HookFilter filter;
+        /** The session that registered it (any object), so that a stopped session removes its own entries only. */
+        final Object session;
 
-        MenuAction(String pluginId, String id, String title, String icon, String target, HookFilter filter) {
+        MenuAction(String pluginId, Object session, String id, String title, String icon, String target, HookFilter filter) {
             this.pluginId = pluginId;
+            this.session = session;
             this.id = id;
             this.title = title;
             this.icon = icon;
@@ -48,7 +66,7 @@ public final class UiRegistry {
     private final CopyOnWriteArrayList<MenuAction> actions = new CopyOnWriteArrayList<>();
 
     /** @throws IllegalArgumentException the declaration is not valid. */
-    public synchronized void register(String pluginId, JsonObject spec) {
+    public synchronized void register(String pluginId, Object session, JsonObject spec) {
         String id = text(spec, "id", true, 64);
         if (!ID.matcher(id).matches()) {
             throw new IllegalArgumentException("a menu action id is letters, digits, '_', '.' and '-' (1 to 64)");
@@ -63,7 +81,7 @@ public final class UiRegistry {
         HookFilter parsed = JsonFilter.parse(filter);
         int own = 0;
         for (MenuAction a : actions) {
-            if (a.pluginId.equals(pluginId)) {
+            if (a.pluginId.equals(pluginId) && a.session == session) {
                 own++;
                 if (a.id.equals(id)) {
                     throw new IllegalArgumentException("menu action '" + id + "' is already registered");
@@ -73,16 +91,26 @@ public final class UiRegistry {
         if (own >= MAX_ACTIONS_PER_PLUGIN) {
             throw new IllegalArgumentException("a plugin can register at most " + MAX_ACTIONS_PER_PLUGIN + " menu actions");
         }
-        actions.add(new MenuAction(pluginId, id, title, icon, target, parsed));
+        actions.add(new MenuAction(pluginId, session, id, title, icon, target, parsed));
     }
 
-    public synchronized boolean unregister(String pluginId, String id) {
+    public synchronized boolean unregister(String pluginId, Object session, String id) {
         for (MenuAction a : actions) {
-            if (a.pluginId.equals(pluginId) && a.id.equals(id)) {
+            if (a.pluginId.equals(pluginId) && a.session == session && a.id.equals(id)) {
                 return actions.remove(a);
             }
         }
         return false;
+    }
+
+    public synchronized int unregisterSession(Object session) {
+        int removed = 0;
+        for (MenuAction a : actions) {
+            if (a.session == session && actions.remove(a)) {
+                removed++;
+            }
+        }
+        return removed;
     }
 
     public synchronized int unregisterOwner(String pluginId) {

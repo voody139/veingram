@@ -51,7 +51,7 @@ public class SandboxProcessTest {
     @Before
     public void setUp() throws Exception {
         assumeNotNull(System.getProperty("veingram.jslib"));
-        perms = new PermissionTable("veingram.builtin");
+        perms = new PermissionTable("veingram:builtin");
         hooks = new HookRegistry(perms);
         ui = new UiRegistry();
         dir = Files.createTempDirectory("vgsandbox").toFile();
@@ -88,7 +88,7 @@ public class SandboxProcessTest {
         c.callTimeoutMs = callTimeoutMs;
         c.loadTimeoutMs = 2000;
         session = new PluginSession(c, factory(mode, limits), perms, hooks, ui, new PluginStorage(dir),
-                (id, why) -> failure.set(why));
+                (id, why, idle) -> failure.set(why));
         String error = session.start();
         assertNull(error, error);
         return session;
@@ -150,7 +150,11 @@ public class SandboxProcessTest {
                 "message.read", "ui.menu");
         Process p = lastProcess();
         p.destroyForcibly().waitFor();
-        hooks.dispatch(message("x"));
+        // noticed without any call: the connection's end fails the session on its own thread
+        long until = System.currentTimeMillis() + 5000;
+        while (System.currentTimeMillis() < until && (failure.get() == null || hooks.hasHandlers(HookType.MESSAGE_RECEIVED) || !ui.list("chat").isEmpty())) {
+            Thread.sleep(20);
+        }
         assertFalse(session.isRunning());
         assertNotNull(failure.get());
         assertFalse(hooks.hasHandlers(HookType.MESSAGE_RECEIVED));

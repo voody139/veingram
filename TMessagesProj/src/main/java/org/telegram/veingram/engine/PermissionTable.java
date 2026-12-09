@@ -18,6 +18,10 @@ public final class PermissionTable implements HookRegistry.PermissionChecker {
 
     /** The built-in owner holds every permission; it runs in the main process under the same checks as the rest. */
     public PermissionTable(String builtinOwner) {
+        // A plugin id is [a-z0-9._-] (ManifestParser): an owner with ':' can never be taken by a plugin.
+        if (builtinOwner.indexOf(':') < 0) {
+            throw new IllegalArgumentException("the built-in owner must contain ':' so that no plugin id can equal it");
+        }
         this.builtinOwner = builtinOwner;
     }
 

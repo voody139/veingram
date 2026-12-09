@@ -30,7 +30,9 @@ import java.util.concurrent.TimeUnit;
  * Rules it keeps:
  * - A newly installed plugin is disabled; enabling it takes an explicit grant, which can only be a subset of what the
  *   manifest asks for. An update that asks for more starts with the old grant, and the rest waits for the user.
- * - A plugin whose sandbox crashes or hangs is restarted, at most MAX_RESTARTS times in RESTART_WINDOW_MS; after that it
+ * - A plugin whose sandbox crashes or hangs during its calls is restarted, at most MAX_RESTARTS times in
+ *   RESTART_WINDOW_MS; a sandbox that went away between calls (usually the system reclaiming memory) at most
+ *   MAX_IDLE_RESTARTS times. After that it
  *   is disabled with the reason kept as its last error.
  * - A plugin that was starting when the app itself died is counted; after MAX_BOOT_FAILURES such starts in a row it
  *   is left disabled.
@@ -41,6 +43,7 @@ import java.util.concurrent.TimeUnit;
 public final class PluginEngine {
 
     public static final int MAX_RESTARTS = 3;
+    public static final int MAX_IDLE_RESTARTS = 10;
     public static final long RESTART_WINDOW_MS = 10 * 60 * 1000;
     public static final int MAX_BOOT_FAILURES = 2;
 
@@ -86,6 +89,7 @@ public final class PluginEngine {
     private final Map<String, PluginSession> sessions = new HashMap<>();
     private final Map<String, String> lastErrors = new HashMap<>();
     private final Map<String, List<Long>> crashes = new HashMap<>();
+    private final Map<String, List<Long>> idleDeaths = new HashMap<>();
     private volatile Listener listener;
     private volatile boolean started;
 
@@ -189,6 +193,7 @@ public final class PluginEngine {
         grants.remove(id);
         lastErrors.remove(id);
         crashes.remove(id);
+        idleDeaths.remove(id);
         clearBootMarker(id);
         saveGrants();
         changed(id);
@@ -229,6 +234,7 @@ public final class PluginEngine {
         grants.put(id, new LinkedHashSet<>(grant));
         saveGrants();
         crashes.remove(id);
+        idleDeaths.remove(id);
         lastErrors.remove(id);
         clearBootMarker(id);
         if (!p.enabled) {
@@ -383,14 +389,14 @@ public final class PluginEngine {
     }
 
     /** A sandbox crashed, hung or ran out of memory. The session already removed what it registered. */
-    private void onSessionFailed(String id, String reason) {
+    private void onSessionFailed(String id, String reason, boolean whileIdle) {
         // The failing call may be on any thread, possibly inside a hook dispatch: hand off before taking the lock.
-        Thread t = new Thread(() -> handleFailure(id, reason), "veingram-recovery");
+        Thread t = new Thread(() -> handleFailure(id, reason, whileIdle), "veingram-recovery");
         t.setDaemon(true);
         t.start();
     }
 
-    private synchronized void handleFailure(String id, String reason) {
+    private synchronized void handleFailure(String id, String reason, boolean whileIdle) {
         PluginSession s = sessions.get(id);
         if (s == null || s.isRunning()) {
             return; // stopped meanwhile, or already replaced
@@ -399,10 +405,12 @@ public final class PluginEngine {
         permissions.clear(id);
         lastErrors.put(id, reason);
         long now = System.currentTimeMillis();
-        List<Long> list = crashes.get(id);
+        Map<String, List<Long>> counts = whileIdle ? idleDeaths : crashes;
+        int max = whileIdle ? MAX_IDLE_RESTARTS : MAX_RESTARTS;
+        List<Long> list = counts.get(id);
         if (list == null) {
             list = new ArrayList<>();
-            crashes.put(id, list);
+            counts.put(id, list);
         }
         for (java.util.Iterator<Long> it = list.iterator(); it.hasNext(); ) {
             if (now - it.next() > RESTART_WINDOW_MS) {
@@ -415,7 +423,7 @@ public final class PluginEngine {
             changed(id);
             return;
         }
-        if (list.size() > MAX_RESTARTS) {
+        if (list.size() > max) {
             disableQuietly(id, "stopped after " + list.size() + " failures in "
                     + TimeUnit.MILLISECONDS.toMinutes(RESTART_WINDOW_MS) + " minutes; last: " + reason);
         } else {

@@ -31,7 +31,7 @@ import java.util.concurrent.Executors;
 public final class VeingramCore {
 
     /** Built-in code registers under this owner; plugins get their own ids and only the permissions they were granted. */
-    public static final String BUILTIN_OWNER = "veingram.builtin";
+    public static final String BUILTIN_OWNER = "veingram:builtin";
 
     /** The newest plugin API this client implements. */
     public static final int API_VERSION = 1;
@@ -53,12 +53,18 @@ public final class VeingramCore {
         t.setDaemon(true);
         return t;
     });
-    /** Observer hooks run here, in order, off the UI thread. */
-    private static final ExecutorService hookThread = Executors.newSingleThreadExecutor(r -> {
+    /**
+     * Observer hooks run here, in order, off the UI thread. The queue is bounded: when handlers fall this far behind,
+     * further events are dropped (and counted) rather than held in memory without limit.
+     */
+    private static final int HOOK_QUEUE = 1000;
+    private static final java.util.concurrent.atomic.AtomicLong droppedEvents = new java.util.concurrent.atomic.AtomicLong();
+    private static final ExecutorService hookThread = new java.util.concurrent.ThreadPoolExecutor(1, 1, 0,
+            java.util.concurrent.TimeUnit.MILLISECONDS, new java.util.concurrent.ArrayBlockingQueue<>(HOOK_QUEUE), r -> {
         Thread t = new Thread(r, "veingram-hooks");
         t.setDaemon(true);
         return t;
-    });
+    }, (task, executor) -> droppedEvents.incrementAndGet());
 
     private VeingramCore() {
     }
@@ -127,6 +133,11 @@ public final class VeingramCore {
     /** Null while the engine is off, starting or failed (engineError then says why it failed). */
     public static PluginEngine engine() {
         return engine;
+    }
+
+    /** Observer events dropped because the hook queue was full. */
+    public static long droppedEvents() {
+        return droppedEvents.get();
     }
 
     public static String engineError() {

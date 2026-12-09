@@ -21,8 +21,8 @@ import java.util.Map;
  * Installed plugins on disk:
  * <pre>
  * root/registry.json            what is installed, which version, enabled or not
- * root/&lt;id&gt;/&lt;version&gt;/...      the unpacked package (kept: the current one and the one before it)
- * root/&lt;id&gt;/data/             the plugin's own data, which updates leave alone
+ * root/p/&lt;id&gt;/&lt;version&gt;/...    the unpacked package (kept: the current one and the one before it)
+ * root/p/&lt;id&gt;/data/           the plugin's own data, which updates leave alone
  * </pre>
  * A package is checked completely before anything is written; it is unpacked into a staging directory and moved into
  * place, so a failed install leaves no half-installed plugin. New plugins start disabled: the user reviews the
@@ -67,11 +67,16 @@ public final class PluginInstaller {
     }
 
     public java.io.File versionDir(String id, String version) {
-        return new File(new File(root, id), version);
+        return new File(pluginDir(id), version);
+    }
+
+    /** Plugins live under root/p/, so that no id can name the registry or the staging directory. */
+    private File pluginDir(String id) {
+        return new File(new File(root, "p"), id);
     }
 
     public java.io.File dataDir(String id) {
-        return new File(new File(root, id), "data");
+        return new File(pluginDir(id), "data");
     }
 
     public synchronized InstalledPlugin install(byte[] packageBytes, Policy policy) throws PackageException {
@@ -122,7 +127,7 @@ public final class PluginInstaller {
         }
 
         File staging = new File(new File(root, STAGING), m.id + "-" + System.nanoTime());
-        File target = new File(new File(root, m.id), m.version);
+        File target = new File(pluginDir(m.id), m.version);
         boolean placed = false;
         try {
             FileOps.mkdirs(staging);
@@ -136,7 +141,7 @@ public final class PluginInstaller {
                 FileOps.mkdirs(dest.getParentFile());
                 FileOps.write(dest, file.getValue());
             }
-            FileOps.mkdirs(new File(root, m.id));
+            FileOps.mkdirs(pluginDir(m.id));
             FileOps.mkdirs(dataDir(m.id));
             FileOps.deleteTree(target);
             FileOps.rename(staging, target);
@@ -144,7 +149,7 @@ public final class PluginInstaller {
 
             String previous = current != null ? current.version : null;
             if (current != null && current.previousVersion != null && !current.previousVersion.equals(m.version)) {
-                FileOps.deleteTree(new File(new File(root, m.id), current.previousVersion));
+                FileOps.deleteTree(new File(pluginDir(m.id), current.previousVersion));
             }
             InstalledPlugin entry = new InstalledPlugin(m.id, m.version, previous, current != null && current.enabled,
                     signature.keyId, System.currentTimeMillis());
@@ -171,7 +176,7 @@ public final class PluginInstaller {
     /** Back to the version an update replaced; the version rolled back from becomes the one to go forward to. */
     public synchronized InstalledPlugin rollback(String id) throws PackageException {
         InstalledPlugin current = require(id);
-        if (current.previousVersion == null || !new File(new File(root, id), current.previousVersion).isDirectory()) {
+        if (current.previousVersion == null || !new File(pluginDir(id), current.previousVersion).isDirectory()) {
             throw new PackageException(Code.NO_PREVIOUS_VERSION, id + " has no earlier version to go back to");
         }
         InstalledPlugin entry = new InstalledPlugin(id, current.previousVersion, current.version, current.enabled,
@@ -204,7 +209,7 @@ public final class PluginInstaller {
         updated.remove(id);
         save(updated);
         plugins.remove(id);
-        FileOps.deleteQuietly(new File(root, id));
+        FileOps.deleteQuietly(pluginDir(id));
     }
 
     public synchronized PluginManifest manifestOf(String id) throws PackageException {
@@ -246,7 +251,7 @@ public final class PluginInstaller {
                 String id = p.get("id").getAsString();
                 String version = p.get("version").getAsString();
                 // an entry whose files are gone is dropped rather than left pointing at nothing
-                if (!PackagePaths.isSafe(id) || !SemVer.isValid(version) || !versionDir(id, version).isDirectory()) {
+                if (!PackagePaths.isSafe(id) || ManifestParser.isReserved(id) || !SemVer.isValid(version) || !versionDir(id, version).isDirectory()) {
                     continue;
                 }
                 String previous = p.has("previous") && !p.get("previous").isJsonNull() ? p.get("previous").getAsString() : null;

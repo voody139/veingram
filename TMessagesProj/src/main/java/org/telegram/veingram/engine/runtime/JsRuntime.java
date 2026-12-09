@@ -12,6 +12,13 @@ public interface JsRuntime extends AutoCloseable {
 
     boolean isDead();
 
+    /**
+     * Called once if the runtime dies on its own (its process ended or broke the protocol), not when it is closed.
+     * An in-process runtime never does.
+     */
+    default void setDeathListener(Runnable listener) {
+    }
+
     @Override
     void close();
 }

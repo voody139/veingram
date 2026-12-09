@@ -28,6 +28,8 @@ public final class RemoteRuntime implements JsRuntime, Transport.Listener {
         public int maxHostCallsPerSecond = 4000;
         public int inboxCapacity = 64;
         public int createTimeoutMs = 5000;
+        /** The host's own work (storage writes...) a request may add to its deadline, in total. */
+        public int maxHostMsPerRequest = 2000;
     }
 
     private static final Object CLOSED = new Object();
@@ -38,6 +40,10 @@ public final class RemoteRuntime implements JsRuntime, Transport.Listener {
     private final BlockingQueue<Object> inbox;
     private volatile boolean dead;
     private volatile boolean violated;
+    private volatile boolean closing;
+    private volatile boolean inRequest;
+    private volatile Runnable deathListener;
+    private final java.util.concurrent.atomic.AtomicBoolean deathReported = new java.util.concurrent.atomic.AtomicBoolean();
     private volatile String closedReason = "the sandbox process ended";
     private int nextId = 1;
     private long windowStartNanos = System.nanoTime();
@@ -74,7 +80,24 @@ public final class RemoteRuntime implements JsRuntime, Transport.Listener {
     }
 
     @Override
+    public void setDeathListener(Runnable listener) {
+        deathListener = listener;
+        if (isDead()) {
+            reportDeath();
+        }
+    }
+
+    /** The sandbox went away between requests (a request in progress reports it through its own result). */
+    private void reportDeath() {
+        Runnable l = deathListener;
+        if (l != null && !closing && !inRequest && deathReported.compareAndSet(false, true)) {
+            l.run();
+        }
+    }
+
+    @Override
     public void close() {
+        closing = true;
         if (!dead) {
             dead = true;
             try {
@@ -112,7 +135,9 @@ public final class RemoteRuntime implements JsRuntime, Transport.Listener {
         if (reason != null && !violated) {
             closedReason = reason;
         }
+        dead = true;
         inbox.add(CLOSED);
+        reportDeath();
     }
 
     private void violation(String why) {
@@ -123,11 +148,21 @@ public final class RemoteRuntime implements JsRuntime, Transport.Listener {
         dead = true;
         transport.kill();
         inbox.add(CLOSED);
+        reportDeath();
     }
 
     // ---- calling thread ----
 
     private NativeRuntime.Result request(Frame frame, int timeoutMs) {
+        inRequest = true;
+        try {
+            return requestInner(frame, timeoutMs);
+        } finally {
+            inRequest = false;
+        }
+    }
+
+    private NativeRuntime.Result requestInner(Frame frame, int timeoutMs) {
         if (dead) {
             return finished(NativeRuntime.DEAD, closedReason);
         }
@@ -141,6 +176,7 @@ public final class RemoteRuntime implements JsRuntime, Transport.Listener {
         }
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos((long) timeoutMs + limits.graceMs);
         int hostCalls = 0;
+        long hostNanos = 0;
         while (true) {
             Object item;
             try {
@@ -171,7 +207,13 @@ public final class RemoteRuntime implements JsRuntime, Transport.Listener {
             if (!serveHostCall(in)) {
                 return die(NativeRuntime.DEAD, "the sandbox connection broke", true);
             }
-            deadline += System.nanoTime() - served; // time spent in the host's own work is not the script's
+            long spent = System.nanoTime() - served;
+            hostNanos += spent;
+            if (hostNanos > TimeUnit.MILLISECONDS.toNanos(limits.maxHostMsPerRequest)) {
+                return die(NativeRuntime.TIMEOUT, "the script's host calls took over " + limits.maxHostMsPerRequest
+                        + " ms", true);
+            }
+            deadline += spent; // time spent in the host's own work is not the script's, up to the limit above
         }
     }
 
@@ -227,6 +269,7 @@ public final class RemoteRuntime implements JsRuntime, Transport.Listener {
         String message = in.field(1) == null ? null : new String(in.field(1), StandardCharsets.UTF_8);
         if (status == NativeRuntime.TIMEOUT || status == NativeRuntime.OUT_OF_MEMORY || status == NativeRuntime.DEAD) {
             dead = true;
+            closing = true; // reported through this result; the process ending after it is no separate death
             transport.kill();
         }
         return new NativeRuntime.Result(status, text, message);
@@ -234,6 +277,7 @@ public final class RemoteRuntime implements JsRuntime, Transport.Listener {
 
     private NativeRuntime.Result die(int status, String message, boolean kill) {
         dead = true;
+        closing = true; // reported through the result of the request in progress
         if (violated) {
             message = closedReason; // the first cause is the one worth reporting
         }

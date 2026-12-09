@@ -62,7 +62,7 @@ public class PluginEngineTest {
     }
 
     private PluginEngine newEngine(RuntimeFactory factory) throws Exception {
-        perms = new PermissionTable("veingram.builtin");
+        perms = new PermissionTable("veingram:builtin");
         hooks = new HookRegistry(perms);
         ui = new UiRegistry();
         PluginInstaller.Policy policy = new PluginInstaller.Policy();
@@ -297,26 +297,66 @@ public class PluginEngineTest {
     }
 
     @Test
-    public void crashedSandboxIsRestartedThenGivenUp() throws Exception {
+    public void reservedIdsAreRefused() throws Exception {
+        for (String id : new String[] {"veingram.core", "org.telegram.messenger"}) {
+            try {
+                engine.install(pkg(id, "1.0.0", "", null));
+                fail(id);
+            } catch (PackageException e) {
+                assertEquals(PackageException.Code.INVALID_MANIFEST, e.code);
+            }
+        }
+    }
+
+    @Test
+    public void idsLikeTheRegistryFileDoNotBreakTheInstaller() throws Exception {
+        engine.install(pkg("registry.json", "1.0.0", "", null));
+        engine.install(pkg("registry.json.tmp", "1.0.0", "", null));
+        engine.install(pkg("a.b", "1.0.0", "", null));
+        assertNull(engine.enable("a.b", set()));
+        assertEquals(3, engine.list().size());
+    }
+
+    @Test
+    public void sandboxThatDiesBetweenCallsIsRestartedWithoutWaitingForAnEvent() throws Exception {
         engine = newEngine(ProcessSandboxFactory.create("normal", ProcessSandboxFactory.limits(), spawned));
-        engine.install(pkg("a.b", "1.0.0", "vg.on('onMessageReceived', function () {});", null, "message.read"));
+        engine.install(pkg("a.b", "1.0.0", "vg.on('onMessageReceived', function () {});"
+                + "vg.registerMenuAction({id: 'm', title: 'M', target: 'chat', onClick: function () {}});",
+                null, "message.read", "ui.menu"));
+        assertNull(engine.enable("a.b", set("message.read", "ui.menu")));
+        spawned.get(0).destroyForcibly().waitFor(); // as the system's low-memory killer would
+        long until = System.currentTimeMillis() + 30_000;
+        while (System.currentTimeMillis() < until && !(spawned.size() == 2 && engine.status("a.b").running)) {
+            Thread.sleep(50);
+        }
+        PluginEngine.Status s = engine.status("a.b");
+        assertTrue(s.lastError, s.running);
+        assertEquals(2, spawned.size());
+        assertTrue(s.installed.enabled);
+        assertTrue(hooks.hasHandlers(HookType.MESSAGE_RECEIVED));
+        assertEquals(1, ui.list("chat").size()); // the old session's entry gone, the new one's there
+    }
+
+    @Test
+    public void pluginThatKeepsTimingOutIsRestartedThenDisabled() throws Exception {
+        engine.install(pkg("a.b", "1.0.0", "vg.on('onMessageReceived', function () { for (;;) {} });", null,
+                "message.read"));
         assertNull(engine.enable("a.b", set("message.read")));
         for (int round = 1; round <= PluginEngine.MAX_RESTARTS + 1; round++) {
-            Process p = spawned.get(spawned.size() - 1);
-            p.destroyForcibly().waitFor();
-            hooks.dispatch(message("x")); // finds the sandbox gone
-            int expected = round + 1;
-            long until = System.currentTimeMillis() + 30_000;
+            hooks.dispatch(message("x"));
+            long until = System.currentTimeMillis() + 10_000;
+            boolean last = round > PluginEngine.MAX_RESTARTS;
             while (System.currentTimeMillis() < until) {
                 PluginEngine.Status s = engine.status("a.b");
-                if (round <= PluginEngine.MAX_RESTARTS ? s.running && spawned.size() == expected : !s.installed.enabled) {
+                if (last ? !s.installed.enabled : s.running && s.lastError != null && s.lastError.startsWith("restarted")) {
                     break;
                 }
-                Thread.sleep(50);
+                Thread.sleep(20);
             }
             PluginEngine.Status s = engine.status("a.b");
-            if (round <= PluginEngine.MAX_RESTARTS) {
-                assertTrue("restart " + round + ": " + s.lastError, s.running);
+            if (!last) {
+                assertTrue("round " + round + ": " + s.lastError, s.running);
+                // the next round must see a fresh failure
                 assertTrue(hooks.hasHandlers(HookType.MESSAGE_RECEIVED));
             } else {
                 assertFalse(s.installed.enabled);

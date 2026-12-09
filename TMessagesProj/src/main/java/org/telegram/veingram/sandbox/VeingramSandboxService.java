@@ -9,6 +9,7 @@ import android.os.RemoteException;
 import android.util.Log;
 
 import org.telegram.veingram.engine.ipc.Frame;
+import org.telegram.veingram.engine.ipc.FrameChunks;
 import org.telegram.veingram.engine.ipc.SandboxServer;
 import org.telegram.veingram.engine.ipc.Transport;
 
@@ -53,6 +54,7 @@ public class VeingramSandboxService extends Service {
     private static final Object LOCK = new Object();
     private static boolean connected;
     private static volatile Transport.Listener listener;
+    private static final FrameChunks.Assembler incoming = new FrameChunks.Assembler();
     private static volatile String processName;
 
     /** True in a sandbox process, where the client must not start (ApplicationLoader). */
@@ -113,8 +115,18 @@ public class VeingramSandboxService extends Service {
                 return;
             }
             Transport.Listener l = listener;
-            if (l != null) {
-                l.onFrame(data);
+            if (l == null) {
+                return;
+            }
+            byte[] whole;
+            try {
+                whole = incoming.add(data); // one-way calls to this binder come one at a time
+            } catch (IOException e) {
+                exitNow();
+                return;
+            }
+            if (whole != null) {
+                l.onFrame(whole);
             }
         }
 
@@ -160,12 +172,14 @@ public class VeingramSandboxService extends Service {
         }
 
         @Override
-        public void send(byte[] frame) throws IOException {
+        public synchronized void send(byte[] frame) throws IOException {
             if (frame.length > Frame.MAX_FRAME_BYTES) {
                 throw new IOException("message too large (limit " + Frame.MAX_FRAME_BYTES + " bytes)");
             }
             try {
-                host.frame(frame);
+                for (byte[] piece : FrameChunks.split(frame)) {
+                    host.frame(piece);
+                }
             } catch (RemoteException e) {
                 throw new IOException("the app is gone", e);
             }

@@ -4,6 +4,8 @@ How a plugin's JavaScript is kept apart from the client, what each layer guarant
 
 ## Layers
 
+0. **Ids.** Plugin ids are `[a-z0-9._-]`; `veingram.*` and `org.telegram.*` are reserved. The built-in owner is
+   `veingram:builtin`, which no plugin id can equal. Plugin files live under `plugins/p/<id>/`.
 1. **QuickJS runtime** (`jni/veingram`, Telegram's QuickJS fork). No `std`/`os` modules, no timers, no WebAssembly,
    no `SharedArrayBuffer`/`Atomics`. The only way out is the host function the prelude hides behind the frozen `vg`
    object. Per-call deadline (interrupt handler), memory and stack limits. A timeout or out-of-memory kills the runtime.
@@ -20,10 +22,16 @@ never unparcels a class chosen by the untrusted process. Each `byte[]` is one `F
 
 | Limit | Value | Where |
 |---|---|---|
-| Frame size | 256 KB (the Binder buffer is 1 MB per process) | `Frame.MAX_FRAME_BYTES`, checked on both sides |
+| Frame size | 256 KB | `Frame.MAX_FRAME_BYTES`, checked on both sides |
+| One Binder transaction | 32 KB (frames travel in pieces: a one-way call takes room in the receiver's async Binder buffer) | `FrameChunks` |
 | Plugin entry script | 80 000 characters | `PluginSession.MAX_ENTRY_CHARS` |
 | Host calls per request | 500 | `RemoteRuntime.Limits` |
 | Host calls per second | 4 000 | `RemoteRuntime.Limits` |
+| Host work added to a request's deadline | 2 s in total, then the request times out | `RemoteRuntime.Limits` |
+| Hook handlers per plugin | 64, ids not reused | `PluginSession.MAX_HOOKS` |
+| Menu entries per plugin | 32 | `UiRegistry` |
+| Log lines kept | 200 × 2000 chars, levels debug/info/warn/error | `PluginSession` |
+| Observer events queued | 1 000, then dropped and counted | `VeingramCore` |
 | Unread frames from the sandbox | 64 | `RemoteRuntime.Limits` |
 | Script call deadline | 200 ms (handlers), 1 s (load) | `PluginSession.Config` |
 | Grace past the deadline | 500 ms, then the process is killed | `RemoteRuntime.Limits` |
@@ -32,12 +40,16 @@ never unparcels a class chosen by the untrusted process. Each `byte[]` is one `F
 
 Anything malformed, unexpected, over a limit or late ends the connection: `IVeingramSandbox.kill()` (the process ends
 itself, even with its script thread stuck), then `unbindService` (the system takes down an isolated process nobody
-binds). The session fails, every hook and menu entry it registered is removed, and `PluginEngine` restarts it at most
-3 times in 10 minutes before disabling it.
+binds). The session fails, every hook and menu entry it registered is removed (its own, by registration handle, so a
+newer session of the same plugin is not touched), and `PluginEngine` restarts it: at most 3 times in 10 minutes for
+failures during its calls, at most 10 times for a process that ended between calls (usually the system reclaiming
+memory). A process that ends between calls is noticed when it ends, not at the next call.
 
 ## Threads
 
 - Observer hooks are dispatched on `veingram-hooks`, never on the UI thread (`VeingramCore`, `VeingramEventBridge`).
+- Cancellable, transform and UI-extension hooks run on the caller's thread and none is wired yet. Each plugin handler
+  can take up to ~700 ms plus host time, so their call sites (Stage 5) must not be on the UI thread.
 - Engine work (install, enable, sandbox start) runs on `veingram-engine`. `AndroidRuntimeFactory` refuses the UI thread.
 - A request is synchronous for its calling thread, which also serves the script's host calls.
 

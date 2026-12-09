@@ -9,6 +9,7 @@ import android.os.IBinder;
 import android.os.RemoteException;
 
 import org.telegram.veingram.engine.ipc.Frame;
+import org.telegram.veingram.engine.ipc.FrameChunks;
 import org.telegram.veingram.engine.ipc.Transport;
 
 import java.io.IOException;
@@ -33,14 +34,26 @@ final class SandboxConnection implements Transport, ServiceConnection, IBinder.D
     private volatile IVeingramSandbox sandbox;
     private volatile Listener listener;
     private volatile String endReason;
-    private boolean bound;
+    /** Set before binding: a callback may come before bindService returns (Android 10+, on `callbacks`). */
+    private volatile boolean bindCalled;
+    private final FrameChunks.Assembler incoming = new FrameChunks.Assembler();
 
     private final IVeingramHost.Stub host = new IVeingramHost.Stub() {
         @Override
         public void frame(byte[] data) {
             Listener l = listener;
-            if (l != null && data != null && !ended.get()) {
-                l.onFrame(data);
+            if (l == null || ended.get()) {
+                return;
+            }
+            byte[] whole;
+            try {
+                whole = incoming.add(data); // one-way calls to this binder come one at a time
+            } catch (IOException e) {
+                kill(); // a sandbox that sends malformed pieces is not talked to any more
+                return;
+            }
+            if (whole != null) {
+                l.onFrame(whole);
             }
         }
     };
@@ -56,6 +69,8 @@ final class SandboxConnection implements Transport, ServiceConnection, IBinder.D
     /** Binds and waits for the sandbox. Never on the UI thread (bindService's callbacks come there before Android 10). */
     void bind(Intent intent, long timeoutMs) throws Exception {
         int flags = Context.BIND_AUTO_CREATE;
+        boolean bound;
+        bindCalled = true;
         try {
             if (Build.VERSION.SDK_INT >= 29 && instanceName != null) {
                 bound = context.bindIsolatedService(intent, flags, instanceName, callbacks, this);
@@ -63,7 +78,6 @@ final class SandboxConnection implements Transport, ServiceConnection, IBinder.D
                 bound = context.bindService(intent, this, flags);
             }
         } catch (RuntimeException e) {
-            bound = false;
             end("bind failed: " + e);
             throw new Exception("the plugin sandbox could not be started: " + e.getMessage());
         }
@@ -82,6 +96,9 @@ final class SandboxConnection implements Transport, ServiceConnection, IBinder.D
 
     @Override
     public void onServiceConnected(ComponentName name, IBinder binder) {
+        if (ended.get()) {
+            return; // came after a timeout or a kill: the binding is already released
+        }
         try {
             binder.linkToDeath(this, 0);
         } catch (RemoteException e) {
@@ -129,7 +146,7 @@ final class SandboxConnection implements Transport, ServiceConnection, IBinder.D
     }
 
     @Override
-    public void send(byte[] frame) throws IOException {
+    public synchronized void send(byte[] frame) throws IOException {
         if (frame.length > Frame.MAX_FRAME_BYTES) {
             throw new IOException("message too large (limit " + Frame.MAX_FRAME_BYTES + " bytes)");
         }
@@ -138,7 +155,9 @@ final class SandboxConnection implements Transport, ServiceConnection, IBinder.D
             throw new IOException("connection closed");
         }
         try {
-            s.frame(frame);
+            for (byte[] piece : FrameChunks.split(frame)) {
+                s.frame(piece);
+            }
         } catch (RemoteException e) {
             end("the sandbox process died");
             throw new IOException("the sandbox process died", e);
@@ -169,22 +188,29 @@ final class SandboxConnection implements Transport, ServiceConnection, IBinder.D
             return;
         }
         endReason = reason;
-        IVeingramSandbox s = sandbox;
-        if (s != null) {
-            s.asBinder().unlinkToDeath(this, 0);
-        }
-        if (bound) {
-            try {
-                context.unbindService(this); // the system takes down an isolated process nobody binds
-            } catch (RuntimeException ignored) {
-                // not bound any more (the system dropped the binding first)
+        try {
+            IVeingramSandbox s = sandbox;
+            if (s != null) {
+                try {
+                    s.asBinder().unlinkToDeath(this, 0);
+                } catch (RuntimeException alreadyUnlinked) {
+                    // NoSuchElementException from inside binderDied on some versions: nothing left to unlink
+                }
             }
-        }
-        ready.countDown();
-        onReleased.run();
-        Listener l = listener;
-        if (l != null) {
-            l.onClosed(reason);
+            if (bindCalled) {
+                try {
+                    context.unbindService(this); // the system takes down an isolated process nobody binds
+                } catch (RuntimeException notBound) {
+                    // the system dropped the binding first, or bindService refused it
+                }
+            }
+        } finally {
+            ready.countDown();
+            onReleased.run();
+            Listener l = listener;
+            if (l != null) {
+                l.onClosed(reason);
+            }
         }
     }
 }
