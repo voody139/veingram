@@ -299,7 +299,38 @@ static void test_many_cycles(void) {
     }
 }
 
+#include <pthread.h>
+
+struct thread_job {
+    VgRuntime *rt;
+    int rc;
+    char *res;
+};
+
+static void *thread_main(void *arg) {
+    struct thread_job *j = arg;
+    char *msg = NULL;
+    j->rc = call(j->rt, "f", "t", 1000, &j->res, &msg);
+    vg_free(msg);
+    return NULL;
+}
+
+static void test_other_thread(void) {
+    /* created on this thread, called from another: the stack check must follow the calling thread */
+    VgRuntime *rt = make(16 << 20, 512 << 10);
+    char *msg = NULL;
+    CHECK(load(rt, "function f(s){ return s + '!'; }", 1000, &msg) == VG_OK, "load");
+    struct thread_job job = {rt, -1, NULL};
+    pthread_t t;
+    pthread_create(&t, NULL, thread_main, &job);
+    pthread_join(t, NULL);
+    CHECK(job.rc == VG_OK && job.res && strcmp(job.res, "t!") == 0, "call from another thread: rc=%d", job.rc);
+    vg_free(job.res);
+    vg_destroy(rt);
+}
+
 int main(void) {
+    test_other_thread();
     test_basic();
     test_promises();
     test_timeout();

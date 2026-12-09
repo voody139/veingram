@@ -209,6 +209,8 @@ static int begin(VgRuntime *v, int timeout_ms, char **message) {
     }
     v->busy = 1;
     v->timed_out = 0;
+    /* the engine measures stack use from the address it saw at creation; calls arrive from different threads */
+    JS_UpdateStackTop(v->rt);
     v->deadline_ns = timeout_ms > 0 ? now_ns() + (int64_t) timeout_ms * 1000000LL : 0;
     return VG_OK;
 }
