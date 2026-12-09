@@ -84,3 +84,6 @@
 [submodule "TMessagesProj/jni/mtproto-engine"]
 	path = TMessagesProj/jni/mtproto-engine
 	url = https://github.com/TelegramMessenger/mtproto-engine.git
+[submodule "TMessagesProj/jni/veingram/quickjs"]
+	path = TMessagesProj/jni/veingram/quickjs
+	url = https://github.com/TelegramMessenger/quickjs.git
