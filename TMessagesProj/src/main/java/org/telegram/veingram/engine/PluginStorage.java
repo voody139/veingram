@@ -7,8 +7,6 @@ import com.google.gson.JsonParser;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -78,7 +76,7 @@ public final class PluginStorage {
             return;
         }
         try {
-            JsonObject o = JsonParser.parseString(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8))
+            JsonObject o = JsonParser.parseString(new String(FileOps.read(file), StandardCharsets.UTF_8))
                     .getAsJsonObject();
             for (Map.Entry<String, JsonElement> e : o.entrySet()) {
                 String value = e.getValue().getAsString();
@@ -98,12 +96,6 @@ public final class PluginStorage {
         for (Map.Entry<String, String> e : values.entrySet()) {
             o.addProperty(e.getKey(), e.getValue());
         }
-        File parent = file.getParentFile();
-        if (parent != null) {
-            Files.createDirectories(parent.toPath());
-        }
-        File tmp = new File(parent, "storage.json.tmp");
-        Files.write(tmp.toPath(), o.toString().getBytes(StandardCharsets.UTF_8));
-        Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        FileOps.writeAtomically(file, o.toString().getBytes(StandardCharsets.UTF_8));
     }
 }

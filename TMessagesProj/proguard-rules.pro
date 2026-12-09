@@ -97,3 +97,11 @@
 # Use -keep to explicitly keep any other classes shrinking would remove
 #-dontoptimize
 #-dontobfuscate
+# Veingram: the plugin runtime's JNI library looks these up by name (jni/veingram/vg_jni.cpp).
+-keep interface org.telegram.veingram.engine.runtime.NativeRuntime$Host { *; }
+-keep class * implements org.telegram.veingram.engine.runtime.NativeRuntime$Host {
+    byte[] call(byte[], byte[]);
+}
+-keepclasseswithmembernames class org.telegram.veingram.engine.runtime.NativeRuntime {
+    native <methods>;
+}

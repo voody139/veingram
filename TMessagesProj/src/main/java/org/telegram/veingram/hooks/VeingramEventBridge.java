@@ -7,6 +7,7 @@ import org.telegram.messenger.UserConfig;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.Executor;
 
 /**
  * Turns Telegram's own events into hook events without touching the classes that post them. Handlers get ids and
@@ -17,13 +18,19 @@ import java.util.Map;
 public final class VeingramEventBridge implements NotificationCenter.NotificationCenterDelegate {
 
     private final HookRegistry registry;
+    private final Executor executor;
 
-    private VeingramEventBridge(HookRegistry registry) {
+    private VeingramEventBridge(HookRegistry registry, Executor executor) {
         this.registry = registry;
+        this.executor = executor;
     }
 
-    public static void attach(HookRegistry registry) {
-        VeingramEventBridge bridge = new VeingramEventBridge(registry);
+    /**
+     * NotificationCenter posts on the UI thread; the handlers (plugin handlers are a round trip to a sandbox process)
+     * run on `executor`, so the UI never waits for them.
+     */
+    public static void attach(HookRegistry registry, Executor executor) {
+        VeingramEventBridge bridge = new VeingramEventBridge(registry, executor);
         for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
             NotificationCenter.getInstance(a).addObserver(bridge, NotificationCenter.didReceiveNewMessages);
         }
@@ -37,7 +44,9 @@ public final class VeingramEventBridge implements NotificationCenter.Notificatio
     }
 
     private void onNewMessages(int account, Object[] args) {
-        if (!registry.hasHandlers(HookType.MESSAGE_RECEIVED) || args.length < 4 || !(args[1] instanceof ArrayList)) {
+        // Never throws into NotificationCenter: an unexpected shape of Telegram's arguments only skips the hook.
+        if (!registry.hasHandlers(HookType.MESSAGE_RECEIVED) || args.length < 4 || !(args[0] instanceof Long)
+                || !(args[1] instanceof ArrayList) || !(args[2] instanceof Boolean)) {
             return;
         }
         long dialogId = (Long) args[0];
@@ -53,7 +62,7 @@ public final class VeingramEventBridge implements NotificationCenter.Notificatio
             data.put("messageId", message.getId());
             data.put("out", message.isOutOwner());
             data.put("scheduled", scheduled);
-            registry.dispatch(new HookEvent(HookType.MESSAGE_RECEIVED, data));
+            registry.dispatchAsync(new HookEvent(HookType.MESSAGE_RECEIVED, data), executor);
         }
     }
 }

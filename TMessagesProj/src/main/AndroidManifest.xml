@@ -478,6 +478,35 @@
             android:exported="false"
             tools:targetApi="29" />
 
+        <!-- Veingram plugin sandboxes (VeingramSandboxService): a plugin's JavaScript runs here, under an isolated uid with
+             no permissions, files or network. Android 10+: one process per plugin from the first (bindIsolatedService);
+             Android 6-9: the Slot services, one process each. -->
+        <service
+            android:name="org.telegram.veingram.sandbox.VeingramSandboxService"
+            android:process=":vgsandbox"
+            android:isolatedProcess="true"
+            android:exported="false" />
+        <service
+            android:name="org.telegram.veingram.sandbox.VeingramSandboxService$Slot0"
+            android:process=":vgsandbox0"
+            android:isolatedProcess="true"
+            android:exported="false" />
+        <service
+            android:name="org.telegram.veingram.sandbox.VeingramSandboxService$Slot1"
+            android:process=":vgsandbox1"
+            android:isolatedProcess="true"
+            android:exported="false" />
+        <service
+            android:name="org.telegram.veingram.sandbox.VeingramSandboxService$Slot2"
+            android:process=":vgsandbox2"
+            android:isolatedProcess="true"
+            android:exported="false" />
+        <service
+            android:name="org.telegram.veingram.sandbox.VeingramSandboxService$Slot3"
+            android:process=":vgsandbox3"
+            android:isolatedProcess="true"
+            android:exported="false" />
+
         <service
             android:name=".AuthenticatorService"
             android:exported="true"

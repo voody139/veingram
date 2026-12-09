@@ -301,7 +301,9 @@ public class ApplicationLoader extends Application {
         super.onCreate();
 
         // The widget engine's isolated process has no files, network or accounts: none of the client starts there.
-        if (org.telegram.utils.twidget.WidgetEngineService.isEngineProcess()) {
+        // Neither in a Veingram plugin sandbox (an isolated process too).
+        if (org.telegram.utils.twidget.WidgetEngineService.isEngineProcess()
+                || org.telegram.veingram.sandbox.VeingramSandboxService.isSandboxProcess()) {
             return;
         }
 
@@ -402,7 +404,8 @@ public class ApplicationLoader extends Application {
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         // The widget engine's isolated process skips the client's start in onCreate, and so does every callback after it.
-        if (org.telegram.utils.twidget.WidgetEngineService.isEngineProcess()) {
+        if (org.telegram.utils.twidget.WidgetEngineService.isEngineProcess()
+                || org.telegram.veingram.sandbox.VeingramSandboxService.isSandboxProcess()) {
             return;
         }
         try {

@@ -8,15 +8,9 @@ import com.google.gson.JsonParser;
 
 import org.telegram.veingram.engine.PackageException.Code;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.FileVisitResult;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.SimpleFileVisitor;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -39,7 +33,7 @@ public final class PluginInstaller {
     public static final class Policy {
         public TrustStore trust = new TrustStore();
         /** Developer Mode only: install packages without a signature. A package with a wrong signature never installs. */
-        public boolean allowUnsigned;
+        public volatile boolean allowUnsigned;
         /** Manual version management: install an older version over a newer one. */
         public boolean allowDowngrade;
         public int minApiVersion = 1;
@@ -50,14 +44,14 @@ public final class PluginInstaller {
     private static final String REGISTRY = "registry.json";
     private static final String STAGING = ".staging";
 
-    private final Path root;
+    private final File root;
     private final Map<String, InstalledPlugin> plugins = new LinkedHashMap<>();
 
     public PluginInstaller(java.io.File rootDir) throws PackageException {
-        this.root = rootDir.toPath();
+        this.root = rootDir;
         try {
-            Files.createDirectories(root);
-            deleteTree(root.resolve(STAGING));
+            FileOps.mkdirs(root);
+            FileOps.deleteTree(new File(root, STAGING));
         } catch (IOException e) {
             throw new PackageException(Code.IO, "cannot use " + rootDir, e);
         }
@@ -73,11 +67,11 @@ public final class PluginInstaller {
     }
 
     public java.io.File versionDir(String id, String version) {
-        return root.resolve(id).resolve(version).toFile();
+        return new File(new File(root, id), version);
     }
 
     public java.io.File dataDir(String id) {
-        return root.resolve(id).resolve("data").toFile();
+        return new File(new File(root, id), "data");
     }
 
     public synchronized InstalledPlugin install(byte[] packageBytes, Policy policy) throws PackageException {
@@ -127,28 +121,30 @@ public final class PluginInstaller {
             }
         }
 
-        Path staging = root.resolve(STAGING).resolve(m.id + "-" + System.nanoTime());
-        Path target = root.resolve(m.id).resolve(m.version);
+        File staging = new File(new File(root, STAGING), m.id + "-" + System.nanoTime());
+        File target = new File(new File(root, m.id), m.version);
         boolean placed = false;
         try {
-            Files.createDirectories(staging);
+            FileOps.mkdirs(staging);
+            String stagingPath = staging.getCanonicalPath() + File.separator;
             for (Map.Entry<String, byte[]> file : pkg.files().entrySet()) {
-                Path dest = staging.resolve(file.getKey()).normalize();
-                if (!dest.startsWith(staging)) {
+                // PluginPackage already refused unsafe names; this is the second check, on the real path
+                File dest = new File(staging, file.getKey());
+                if (!PackagePaths.isSafe(file.getKey()) || !dest.getCanonicalPath().startsWith(stagingPath)) {
                     throw new PackageException(Code.UNSAFE_PATH, "unsafe path in the package: " + file.getKey());
                 }
-                Files.createDirectories(dest.getParent());
-                Files.write(dest, file.getValue());
+                FileOps.mkdirs(dest.getParentFile());
+                FileOps.write(dest, file.getValue());
             }
-            Files.createDirectories(root.resolve(m.id));
-            Files.createDirectories(dataDir(m.id).toPath());
-            deleteTree(target);
-            move(staging, target);
+            FileOps.mkdirs(new File(root, m.id));
+            FileOps.mkdirs(dataDir(m.id));
+            FileOps.deleteTree(target);
+            FileOps.rename(staging, target);
             placed = true;
 
             String previous = current != null ? current.version : null;
             if (current != null && current.previousVersion != null && !current.previousVersion.equals(m.version)) {
-                deleteTree(root.resolve(m.id).resolve(current.previousVersion));
+                FileOps.deleteTree(new File(new File(root, m.id), current.previousVersion));
             }
             InstalledPlugin entry = new InstalledPlugin(m.id, m.version, previous, current != null && current.enabled,
                     signature.keyId, System.currentTimeMillis());
@@ -159,23 +155,23 @@ public final class PluginInstaller {
             return entry;
         } catch (IOException e) {
             if (placed) {
-                deleteQuietly(target);
+                FileOps.deleteQuietly(target);
             }
             throw new PackageException(Code.IO, "installing " + m.id + " failed", e);
         } catch (PackageException e) {
             if (placed) {
-                deleteQuietly(target);
+                FileOps.deleteQuietly(target);
             }
             throw e;
         } finally {
-            deleteQuietly(staging);
+            FileOps.deleteQuietly(staging);
         }
     }
 
     /** Back to the version an update replaced; the version rolled back from becomes the one to go forward to. */
     public synchronized InstalledPlugin rollback(String id) throws PackageException {
         InstalledPlugin current = require(id);
-        if (current.previousVersion == null || !Files.isDirectory(root.resolve(id).resolve(current.previousVersion))) {
+        if (current.previousVersion == null || !new File(new File(root, id), current.previousVersion).isDirectory()) {
             throw new PackageException(Code.NO_PREVIOUS_VERSION, id + " has no earlier version to go back to");
         }
         InstalledPlugin entry = new InstalledPlugin(id, current.previousVersion, current.version, current.enabled,
@@ -208,7 +204,7 @@ public final class PluginInstaller {
         updated.remove(id);
         save(updated);
         plugins.remove(id);
-        deleteQuietly(root.resolve(id));
+        FileOps.deleteQuietly(new File(root, id));
     }
 
     public synchronized PluginManifest manifestOf(String id) throws PackageException {
@@ -229,8 +225,7 @@ public final class PluginInstaller {
 
     private PluginManifest readManifest(InstalledPlugin plugin) {
         try {
-            return ManifestParser.parse(Files.readAllBytes(root.resolve(plugin.id).resolve(plugin.version)
-                    .resolve(PluginPackage.MANIFEST)));
+            return ManifestParser.parse(FileOps.read(new File(versionDir(plugin.id, plugin.version), PluginPackage.MANIFEST)));
         } catch (IOException | PackageException e) {
             return null;
         }
@@ -239,23 +234,23 @@ public final class PluginInstaller {
     // --- registry file -------------------------------------------------------------------------------------------
 
     private void load() {
-        Path file = root.resolve(REGISTRY);
-        if (!Files.exists(file)) {
+        File file = new File(root, REGISTRY);
+        if (!file.exists()) {
             return;
         }
         try {
-            JsonObject o = JsonParser.parseString(new String(Files.readAllBytes(file), StandardCharsets.UTF_8))
+            JsonObject o = JsonParser.parseString(new String(FileOps.read(file), StandardCharsets.UTF_8))
                     .getAsJsonObject();
             for (JsonElement item : o.getAsJsonArray("plugins")) {
                 JsonObject p = item.getAsJsonObject();
                 String id = p.get("id").getAsString();
                 String version = p.get("version").getAsString();
                 // an entry whose files are gone is dropped rather than left pointing at nothing
-                if (!PackagePaths.isSafe(id) || !SemVer.isValid(version) || !Files.isDirectory(root.resolve(id).resolve(version))) {
+                if (!PackagePaths.isSafe(id) || !SemVer.isValid(version) || !versionDir(id, version).isDirectory()) {
                     continue;
                 }
                 String previous = p.has("previous") && !p.get("previous").isJsonNull() ? p.get("previous").getAsString() : null;
-                if (previous != null && (!SemVer.isValid(previous) || !Files.isDirectory(root.resolve(id).resolve(previous)))) {
+                if (previous != null && (!SemVer.isValid(previous) || !versionDir(id, previous).isDirectory())) {
                     previous = null;
                 }
                 String signedBy = p.has("signed_by") && !p.get("signed_by").isJsonNull() ? p.get("signed_by").getAsString() : null;
@@ -265,10 +260,8 @@ public final class PluginInstaller {
         } catch (IOException | JsonParseException | IllegalStateException | NullPointerException | UnsupportedOperationException e) {
             // a damaged registry is set aside and the client starts with no plugins instead of failing to start
             plugins.clear();
-            try {
-                Files.move(file, root.resolve(REGISTRY + ".corrupt"), StandardCopyOption.REPLACE_EXISTING);
-            } catch (IOException ignored) {
-                // nothing more to do
+            if (!file.renameTo(new File(root, REGISTRY + ".corrupt"))) {
+                file.delete(); // it must not be read again; the plugins' files stay and can be installed again
             }
         }
     }
@@ -292,50 +285,10 @@ public final class PluginInstaller {
         JsonObject file = new JsonObject();
         file.addProperty("format", 1);
         file.add("plugins", array);
-        Path tmp = root.resolve(REGISTRY + ".tmp");
         try {
-            Files.write(tmp, file.toString().getBytes(StandardCharsets.UTF_8));
-            move(tmp, root.resolve(REGISTRY));
+            FileOps.writeAtomically(new File(root, REGISTRY), file.toString().getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
             throw new PackageException(Code.IO, "cannot save the plugin registry", e);
         }
-    }
-
-    // --- files ---------------------------------------------------------------------------------------------------
-
-    private static void move(Path from, Path to) throws IOException {
-        try {
-            Files.move(from, to, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(from, to, StandardCopyOption.REPLACE_EXISTING);
-        }
-    }
-
-    private static void deleteQuietly(Path path) {
-        try {
-            deleteTree(path);
-        } catch (IOException ignored) {
-            // leftovers in staging are removed at the next start
-        }
-    }
-
-    /** Deletes a directory tree without following symbolic links. */
-    private static void deleteTree(Path path) throws IOException {
-        if (!Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-            return;
-        }
-        Files.walkFileTree(path, new SimpleFileVisitor<Path>() {
-            @Override
-            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                Files.delete(file);
-                return FileVisitResult.CONTINUE;
-            }
-
-            @Override
-            public FileVisitResult postVisitDirectory(Path dir, IOException exc) throws IOException {
-                Files.delete(dir);
-                return FileVisitResult.CONTINUE;
-            }
-        });
     }
 }

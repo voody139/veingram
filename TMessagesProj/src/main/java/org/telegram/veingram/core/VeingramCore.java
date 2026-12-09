@@ -4,25 +4,61 @@ import android.content.Context;
 
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.UserConfig;
+import org.telegram.veingram.engine.PermissionTable;
+import org.telegram.veingram.engine.PluginEngine;
+import org.telegram.veingram.engine.PluginInstaller;
+import org.telegram.veingram.engine.UiRegistry;
 import org.telegram.veingram.hooks.HookEvent;
+import org.telegram.veingram.hooks.HookKind;
 import org.telegram.veingram.hooks.HookRegistry;
 import org.telegram.veingram.hooks.HookType;
 import org.telegram.veingram.hooks.VeingramEventBridge;
+import org.telegram.veingram.sandbox.AndroidRuntimeFactory;
 import org.telegram.veingram.storage.VeingramPrefs;
 
+import java.io.File;
 import java.util.Collections;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
-/** Entry point of the Veingram layer: the client calls these few methods, everything else lives under `veingram`. */
+/**
+ * Entry point of the Veingram layer: the client calls these few methods, everything else lives under `veingram`.
+ *
+ * Nothing here may break the client: the engine starts on its own thread after the client's start, any failure of it
+ * leaves the engine off (engineError says why) and the client runs as without plugins. With the Plugin Engine switch
+ * off, no plugin runs and no sandbox process is started at all.
+ */
 public final class VeingramCore {
 
     /** Built-in code registers under this owner; plugins get their own ids and only the permissions they were granted. */
     public static final String BUILTIN_OWNER = "veingram.builtin";
 
+    /** The newest plugin API this client implements. */
     public static final int API_VERSION = 1;
+    /** Veingram's own version, against which manifests' min_version is checked. */
+    public static final String VERSION = "1.0.0";
 
     private static volatile boolean inited;
     private static VeingramPrefs prefs;
     private static HookRegistry hooks;
+    private static final PermissionTable permissions = new PermissionTable(BUILTIN_OWNER);
+    private static final UiRegistry ui = new UiRegistry();
+    private static final PluginInstaller.Policy policy = new PluginInstaller.Policy();
+    private static volatile PluginEngine engine;
+    private static volatile String engineError;
+
+    /** Plugin engine work (install, enable, sandbox start): blocking, never on the UI thread. */
+    private static final ExecutorService engineThread = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "veingram-engine");
+        t.setDaemon(true);
+        return t;
+    });
+    /** Observer hooks run here, in order, off the UI thread. */
+    private static final ExecutorService hookThread = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "veingram-hooks");
+        t.setDaemon(true);
+        return t;
+    });
 
     private VeingramCore() {
     }
@@ -32,29 +68,97 @@ public final class VeingramCore {
         if (inited) {
             return;
         }
-        prefs = new VeingramPrefs(context);
-        HookRegistry registry = new HookRegistry(
-                // Nothing but the built-in code holds permissions until the plugin runtime grants them per plugin.
-                (ownerId, permission) -> BUILTIN_OWNER.equals(ownerId));
-        registry.setLog(new HookRegistry.Log() {
-            @Override
-            public void d(String message) {
-                FileLog.d("veingram: " + message);
-            }
+        try {
+            prefs = new VeingramPrefs(context);
+            HookRegistry registry = new HookRegistry(permissions);
+            registry.setLog(new HookRegistry.Log() {
+                @Override
+                public void d(String message) {
+                    FileLog.d("veingram: " + message);
+                }
 
-            @Override
-            public void e(String message, Throwable error) {
-                FileLog.e("veingram: " + message, error);
-            }
-        });
-        hooks = registry;
-        VeingramEventBridge.attach(registry);
-        inited = true;
+                @Override
+                public void e(String message, Throwable error) {
+                    FileLog.e("veingram: " + message, error);
+                }
+            });
+            hooks = registry;
+            VeingramEventBridge.attach(registry, hookThread);
+            inited = true;
+        } catch (Throwable error) {
+            // The layer did not come up; the client goes on without it.
+            FileLog.e("veingram: init failed", error);
+            engineError = "init: " + error;
+            return;
+        }
+        if (prefs.isPluginEngineEnabled()) {
+            Context app = context.getApplicationContext();
+            engineThread.execute(() -> startEngine(app));
+        }
         fire(HookType.APPLICATION_START);
+    }
+
+    private static void startEngine(Context context) {
+        try {
+            policy.minApiVersion = 1;
+            policy.maxApiVersion = API_VERSION;
+            policy.hostVersion = VERSION;
+            policy.allowUnsigned = isDeveloperModeEnabled();
+            // The trust store is empty until the project's signing key is set up: only Developer Mode installs then.
+            PluginEngine created = new PluginEngine(new File(context.getFilesDir(), "veingram"), policy, permissions,
+                    hooks, ui, new AndroidRuntimeFactory(context), API_VERSION);
+            created.start();
+            engine = created;
+        } catch (Throwable error) {
+            FileLog.e("veingram: the plugin engine did not start", error);
+            engineError = String.valueOf(error);
+            engine = null;
+        }
     }
 
     public static HookRegistry hooks() {
         return hooks;
+    }
+
+    public static UiRegistry ui() {
+        return ui;
+    }
+
+    /** Null while the engine is off, starting or failed (engineError then says why it failed). */
+    public static PluginEngine engine() {
+        return engine;
+    }
+
+    public static String engineError() {
+        return engineError;
+    }
+
+    /** Runs engine work on the engine's thread. */
+    public static void onEngineThread(Runnable work) {
+        engineThread.execute(work);
+    }
+
+    public static boolean isPluginEngineEnabled() {
+        return inited && prefs.isPluginEngineEnabled();
+    }
+
+    /** Off: every plugin is stopped and the sandboxes released at once; their enabled state is kept for when it is on. */
+    public static void setPluginEngineEnabled(Context context, boolean enabled) {
+        if (!inited) {
+            return;
+        }
+        prefs.setPluginEngineEnabled(enabled);
+        Context app = context.getApplicationContext();
+        engineThread.execute(() -> {
+            PluginEngine current = engine;
+            if (!enabled && current != null) {
+                current.stopAll();
+                engine = null;
+            } else if (enabled && current == null) {
+                engineError = null;
+                startEngine(app);
+            }
+        });
     }
 
     /** Whether one of the signed-in accounts is the developer's. */
@@ -77,6 +181,7 @@ public final class VeingramCore {
             return false;
         }
         prefs.setDeveloperModeEnabled(enabled);
+        policy.allowUnsigned = enabled; // installs from now on; installed plugins stay as they are
         return true;
     }
 
@@ -92,10 +197,17 @@ public final class VeingramCore {
         fire(HookType.APPLICATION_SHUTDOWN);
     }
 
+    /** Observer events go to the hook thread: the caller (the UI thread here) never waits for a handler. */
     private static void fire(HookType type) {
         HookRegistry registry = hooks;
-        if (registry != null && registry.hasHandlers(type)) {
-            registry.dispatch(new HookEvent(type, Collections.emptyMap()));
+        if (registry == null || !registry.hasHandlers(type)) {
+            return;
+        }
+        HookEvent event = new HookEvent(type, Collections.emptyMap());
+        if (type.kind == HookKind.OBSERVER) {
+            registry.dispatchAsync(event, hookThread);
+        } else {
+            registry.dispatch(event);
         }
     }
 }

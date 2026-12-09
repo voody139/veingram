@@ -12,8 +12,6 @@ import org.telegram.veingram.hooks.HookRegistry;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -335,8 +333,7 @@ public final class PluginEngine {
                 lastErrors.put(id, compat);
                 return compat;
             }
-            source = new String(Files.readAllBytes(new File(installer.versionDir(id, p.version), m.entry).toPath()),
-                    StandardCharsets.UTF_8);
+            source = new String(FileOps.read(new File(installer.versionDir(id, p.version), m.entry)), StandardCharsets.UTF_8);
         } catch (IOException | PackageException e) {
             String error = "cannot read the plugin: " + e.getMessage();
             lastErrors.put(id, error);
@@ -402,8 +399,16 @@ public final class PluginEngine {
         permissions.clear(id);
         lastErrors.put(id, reason);
         long now = System.currentTimeMillis();
-        List<Long> list = crashes.computeIfAbsent(id, k -> new ArrayList<>());
-        list.removeIf(at -> now - at > RESTART_WINDOW_MS);
+        List<Long> list = crashes.get(id);
+        if (list == null) {
+            list = new ArrayList<>();
+            crashes.put(id, list);
+        }
+        for (java.util.Iterator<Long> it = list.iterator(); it.hasNext(); ) {
+            if (now - it.next() > RESTART_WINDOW_MS) {
+                it.remove();
+            }
+        }
         list.add(now);
         InstalledPlugin p = installer.get(id);
         if (p == null || !p.enabled) {
@@ -468,8 +473,7 @@ public final class PluginEngine {
             return;
         }
         try {
-            JsonObject o = JsonParser.parseString(new String(Files.readAllBytes(grantsFile.toPath()),
-                    StandardCharsets.UTF_8)).getAsJsonObject();
+            JsonObject o = JsonParser.parseString(new String(FileOps.read(grantsFile), StandardCharsets.UTF_8)).getAsJsonObject();
             for (Map.Entry<String, JsonElement> e : o.entrySet()) {
                 Set<String> set = new LinkedHashSet<>();
                 for (JsonElement p : e.getValue().getAsJsonArray()) {
@@ -496,10 +500,7 @@ public final class PluginEngine {
             o.add(e.getKey(), a);
         }
         try {
-            Files.createDirectories(root.toPath());
-            File tmp = new File(root, "grants.json.tmp");
-            Files.write(tmp.toPath(), o.toString().getBytes(StandardCharsets.UTF_8));
-            Files.move(tmp.toPath(), grantsFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            FileOps.writeAtomically(grantsFile, o.toString().getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
             throw new IllegalStateException("the grants could not be saved", e);
         }
@@ -515,7 +516,7 @@ public final class PluginEngine {
             return 0;
         }
         try {
-            return Integer.parseInt(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).trim());
+            return Integer.parseInt(new String(FileOps.read(f), StandardCharsets.UTF_8).trim());
         } catch (IOException | NumberFormatException e) {
             return MAX_BOOT_FAILURES; // unreadable: treat as a start that never finished
         }
@@ -523,8 +524,7 @@ public final class PluginEngine {
 
     private void writeBootMarker(String id, int count) {
         try {
-            Files.createDirectories(bootDir.toPath());
-            Files.write(bootMarker(id).toPath(), Integer.toString(count).getBytes(StandardCharsets.UTF_8));
+            FileOps.writeAtomically(bootMarker(id), Integer.toString(count).getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
             // Without the marker a start that kills the app is not counted; the start itself still goes ahead.
             lastErrors.put(id, "boot marker not written: " + e.getMessage());
