@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds libveingram_js for the host with CMake and runs the JVM tests that need it (NativeRuntimeTest and what builds
-# on it). Needs cmake, a JDK, gcc/g++, the quickjs submodule and the jars named below.
+# Builds libveingram_js for the host with CMake and runs every Veingram JVM test against it (the runtime, sandbox
+# process and engine tests need the library; the others run too). Needs cmake, a JDK, gcc/g++, the quickjs submodule and the jars named below.
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/../../../src"
@@ -15,7 +15,7 @@ rm -rf "$BUILD/classes" && mkdir -p "$BUILD/classes"
 javac -nowarn -d "$BUILD/classes" -cp "$CP" \
     $(find "$SRC/main/java/org/telegram/veingram/hooks" "$SRC/main/java/org/telegram/veingram/engine" -name '*.java' ! -name VeingramEventBridge.java) \
     "$SRC/main/java/org/telegram/veingram/core/VeingramAccess.java" \
-    $(find "$SRC/test/java/org/telegram/veingram/engine" -name '*.java') 2>&1 | grep -v "Picked up" || true
+    $(find "$SRC/test/java/org/telegram/veingram" -name '*.java') 2>&1 | grep -v "Picked up" || true
 
-TESTS="$(cd "$SRC/test/java" && find org/telegram/veingram/engine/runtime org/telegram/veingram/engine/ipc -name '*Test.java' | sed 's/\.java$//; s#/#.#g')"
+TESTS="$(cd "$SRC/test/java" && find org/telegram/veingram -name '*Test.java' | sed 's/\.java$//; s#/#.#g')"
 java -Dveingram.jslib="$BUILD/native/libveingram_js.so" -cp "$BUILD/classes:$CP" org.junit.runner.JUnitCore $TESTS 2>&1 | grep -v "Picked up"
