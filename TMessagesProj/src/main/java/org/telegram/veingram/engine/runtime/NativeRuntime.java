@@ -8,7 +8,7 @@ import java.nio.charset.StandardCharsets;
  *
  * Meant to be used only inside the isolated plugin process.
  */
-public final class NativeRuntime implements AutoCloseable {
+public final class NativeRuntime implements JsRuntime {
 
     public static final int OK = 0;
     public static final int EXCEPTION = 1;
@@ -31,7 +31,7 @@ public final class NativeRuntime implements AutoCloseable {
         /** Why it failed; null on success. */
         public final String message;
 
-        Result(int status, String text, String message) {
+        public Result(int status, String text, String message) {
             this.status = status;
             this.text = text;
             this.message = message;

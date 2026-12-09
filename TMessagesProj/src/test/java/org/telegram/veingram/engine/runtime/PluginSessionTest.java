@@ -30,6 +30,8 @@ import java.util.concurrent.atomic.AtomicReference;
 /** Needs the host build of libveingram_js: run jni/veingram/test/run_jni.sh. */
 public class PluginSessionTest {
 
+    static final RuntimeFactory FACTORY = (id, mem, stack, host) -> new NativeRuntime(mem, stack, host);
+
     private PermissionTable perms;
     private HookRegistry hooks;
     private UiRegistry ui;
@@ -59,7 +61,7 @@ public class PluginSessionTest {
         c.pluginId = "p.test";
         c.entrySource = source;
         c.callTimeoutMs = 150;
-        session = new PluginSession(c, perms, hooks, ui, new PluginStorage(dir), (id, why) -> failure.set(why));
+        session = new PluginSession(c, FACTORY, perms, hooks, ui, new PluginStorage(dir), (id, why) -> failure.set(why));
         String error = session.start();
         assertNull(error, error);
         return session;
@@ -176,7 +178,7 @@ public class PluginSessionTest {
         PluginSession.Config c = new PluginSession.Config();
         c.pluginId = "p.test";
         c.entrySource = "function (";
-        session = new PluginSession(c, perms, hooks, ui, new PluginStorage(dir), null);
+        session = new PluginSession(c, FACTORY, perms, hooks, ui, new PluginStorage(dir), null);
         assertNotNull(session.start());
     }
 }

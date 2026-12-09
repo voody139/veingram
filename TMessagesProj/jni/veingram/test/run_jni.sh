@@ -17,5 +17,5 @@ javac -nowarn -d "$BUILD/classes" -cp "$CP" \
     "$SRC/main/java/org/telegram/veingram/core/VeingramAccess.java" \
     $(find "$SRC/test/java/org/telegram/veingram/engine" -name '*.java') 2>&1 | grep -v "Picked up" || true
 
-TESTS="$(cd "$SRC/test/java" && find org/telegram/veingram/engine/runtime -name '*Test.java' | sed 's/\.java$//; s#/#.#g')"
+TESTS="$(cd "$SRC/test/java" && find org/telegram/veingram/engine/runtime org/telegram/veingram/engine/ipc -name '*Test.java' | sed 's/\.java$//; s#/#.#g')"
 java -Dveingram.jslib="$BUILD/native/libveingram_js.so" -cp "$BUILD/classes:$CP" org.junit.runner.JUnitCore $TESTS 2>&1 | grep -v "Picked up"

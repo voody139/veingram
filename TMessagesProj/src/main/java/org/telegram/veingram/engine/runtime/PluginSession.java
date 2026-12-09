@@ -41,8 +41,13 @@ public final class PluginSession implements NativeRuntime.Host {
         public long stackLimitBytes = 512L * 1024;
         public int loadTimeoutMs = 1000;
         public int callTimeoutMs = 200;
+        /** Soft limit per handler run; the sandbox round trip is part of it. */
+        public long handlerBudgetMs = 150;
         public JsonObject settings = new JsonObject();
     }
+
+    /** The sandbox protocol carries a script in one message (Frame.MAX_FRAME_BYTES); UTF-8 may take 3 bytes a char. */
+    public static final int MAX_ENTRY_CHARS = 80_000;
 
     private static final Gson GSON = new Gson();
 
@@ -55,12 +60,14 @@ public final class PluginSession implements NativeRuntime.Host {
     private final AtomicBoolean failed = new AtomicBoolean();
     private final Map<Integer, HookRegistry.Registration> registrations = new HashMap<>();
     private final List<String> logLines = new ArrayList<>();
-    private volatile NativeRuntime runtime;
+    private final RuntimeFactory factory;
+    private volatile JsRuntime runtime;
     private volatile String failureReason;
 
-    public PluginSession(Config config, PermissionTable permissions, HookRegistry hooks, UiRegistry ui,
-            PluginStorage storage, FailureListener listener) {
+    public PluginSession(Config config, RuntimeFactory factory, PermissionTable permissions, HookRegistry hooks,
+            UiRegistry ui, PluginStorage storage, FailureListener listener) {
         this.config = config;
+        this.factory = factory;
         this.permissions = permissions;
         this.hooks = hooks;
         this.ui = ui;
@@ -89,7 +96,14 @@ public final class PluginSession implements NativeRuntime.Host {
         if (runtime != null) {
             return "already started";
         }
-        NativeRuntime rt = new NativeRuntime(config.memoryLimitBytes, config.stackLimitBytes, this);
+        JsRuntime rt;
+        try {
+            rt = factory.create(config.pluginId, config.memoryLimitBytes, config.stackLimitBytes, this);
+        } catch (Exception e) {
+            failed.set(true);
+            failureReason = "runtime: " + e.getMessage();
+            return failureReason;
+        }
         runtime = rt;
         NativeRuntime.Result r = rt.load(Prelude.source(config.apiVersion), "veingram:prelude", config.loadTimeoutMs);
         if (!r.ok()) {
@@ -98,6 +112,9 @@ public final class PluginSession implements NativeRuntime.Host {
         r = rt.call("__vg_set_settings", config.settings.toString(), config.callTimeoutMs);
         if (!r.ok()) {
             return fail("settings: " + r.message);
+        }
+        if (config.entrySource.length() > MAX_ENTRY_CHARS) {
+            return fail("entry: the script is larger than " + MAX_ENTRY_CHARS + " characters");
         }
         r = rt.load(config.entrySource, config.pluginId + ":entry", config.loadTimeoutMs);
         if (!r.ok()) {
@@ -126,7 +143,7 @@ public final class PluginSession implements NativeRuntime.Host {
     /** Removes everything the plugin registered and frees its runtime. */
     public void stop() {
         removeRegistrations();
-        NativeRuntime rt = runtime;
+        JsRuntime rt = runtime;
         runtime = null;
         if (rt != null) {
             rt.close();
@@ -168,7 +185,7 @@ public final class PluginSession implements NativeRuntime.Host {
                 int id = args.get("id").getAsInt();
                 HookFilter filter = JsonFilter.parse(args.get("filter"));
                 HookRegistry.Registration reg = hooks.register(type, config.pluginId, args.get("priority").getAsInt(),
-                        filter, event -> dispatch(id, event));
+                        filter, event -> dispatch(id, event), config.handlerBudgetMs);
                 synchronized (registrations) {
                     registrations.put(id, reg);
                 }
@@ -238,7 +255,7 @@ public final class PluginSession implements NativeRuntime.Host {
 
     /** @return the answer text, or null when the call failed (lastError says why; a fatal failure ends the session). */
     private String invoke(String function, String argument) {
-        NativeRuntime rt = runtime;
+        JsRuntime rt = runtime;
         if (rt == null || failed.get()) {
             lastError = "the plugin is not running";
             return null;
@@ -312,7 +329,7 @@ public final class PluginSession implements NativeRuntime.Host {
         if (failed.compareAndSet(false, true)) {
             failureReason = reason;
             removeRegistrations();
-            NativeRuntime rt = runtime;
+            JsRuntime rt = runtime;
             if (rt != null) {
                 rt.close();
             }
