@@ -1,0 +1,116 @@
+package org.telegram.veingram.engine.runtime;
+
+/**
+ * The script every plugin runtime runs before the plugin's own: it builds the `vg` object (the Plugin API), keeps the
+ * plugin's handlers, and defines the functions the host calls (__vg_event, __vg_action, __vg_lifecycle,
+ * __vg_set_settings). The raw `__vg_host` is taken off the global object, so a plugin can only reach the host through
+ * `vg`, and `vg` itself cannot be replaced or changed.
+ *
+ * Handlers are synchronous from the host's point of view: what an event handler changes (cancel, put, contribute) is
+ * what it did before it returned. Work after an `await` still runs, but can no longer change the event.
+ */
+final class Prelude {
+
+    private Prelude() {
+    }
+
+    static String source(int apiVersion) {
+        return SOURCE.replace("__API__", Integer.toString(apiVersion));
+    }
+
+    private static final String SOURCE = ""
+            + "(function (global) {\n"
+            + "  'use strict';\n"
+            + "  var host = global.__vg_host;\n"
+            + "  delete global.__vg_host;\n"
+            + "  var handlers = Object.create(null);\n"
+            + "  var actions = Object.create(null);\n"
+            + "  var lifecycleHandlers = {};\n"
+            + "  var settings = {};\n"
+            + "  var nextId = 1;\n"
+            + "  function call(method, args) {\n"
+            + "    var answer = host(method, args === undefined ? '' : JSON.stringify(args));\n"
+            + "    return answer === '' ? undefined : JSON.parse(answer);\n"
+            + "  }\n"
+            + "  function need(ok, message) { if (!ok) throw new TypeError(message); }\n"
+            + "  var storage = Object.freeze({\n"
+            + "    get: function (key) {\n"
+            + "      var r = call('storage.get', {key: String(key)});\n"
+            + "      return r.found ? JSON.parse(r.value) : undefined;\n"
+            + "    },\n"
+            + "    set: function (key, value) {\n"
+            + "      var text = JSON.stringify(value);\n"
+            + "      need(text !== undefined, 'the value cannot be stored');\n"
+            + "      call('storage.set', {key: String(key), value: text});\n"
+            + "    },\n"
+            + "    remove: function (key) { call('storage.remove', {key: String(key)}); },\n"
+            + "    keys: function () { return call('storage.keys'); }\n"
+            + "  });\n"
+            + "  var vg = Object.freeze({\n"
+            + "    apiVersion: __API__,\n"
+            + "    log: function (level, message) { call('log', {level: String(level), message: String(message)}); },\n"
+            + "    on: function (hook, handler, options) {\n"
+            + "      need(typeof handler === 'function', 'the handler must be a function');\n"
+            + "      options = options || {};\n"
+            + "      var id = nextId++;\n"
+            + "      call('hook.register', {hook: String(hook), id: id, priority: options.priority | 0,\n"
+            + "        filter: options.filter === undefined ? null : options.filter});\n"
+            + "      handlers[id] = handler;\n"
+            + "      return id;\n"
+            + "    },\n"
+            + "    off: function (id) {\n"
+            + "      id = id | 0;\n"
+            + "      call('hook.unregister', {id: id});\n"
+            + "      delete handlers[id];\n"
+            + "    },\n"
+            + "    registerMenuAction: function (spec) {\n"
+            + "      need(spec && typeof spec === 'object' && typeof spec.onClick === 'function',\n"
+            + "        'spec.onClick must be a function');\n"
+            + "      call('ui.menu.register', {id: spec.id, title: spec.title, icon: spec.icon, target: spec.target,\n"
+            + "        filter: spec.filter === undefined ? null : spec.filter});\n"
+            + "      actions[String(spec.id)] = spec.onClick;\n"
+            + "    },\n"
+            + "    unregisterMenuAction: function (id) {\n"
+            + "      call('ui.menu.unregister', {id: String(id)});\n"
+            + "      delete actions[String(id)];\n"
+            + "    },\n"
+            + "    storage: storage,\n"
+            + "    settings: Object.freeze({ get: function () { return settings; } }),\n"
+            + "    lifecycle: function (table) {\n"
+            + "      need(table && typeof table === 'object', 'a table of lifecycle functions is expected');\n"
+            + "      lifecycleHandlers = table;\n"
+            + "    }\n"
+            + "  });\n"
+            + "  function define(name, value) {\n"
+            + "    Object.defineProperty(global, name, {value: value, writable: false, configurable: false, enumerable: false});\n"
+            + "  }\n"
+            + "  define('vg', vg);\n"
+            + "  define('__vg_event', function (json) {\n"
+            + "    var req = JSON.parse(json);\n"
+            + "    var out = {cancelled: false, puts: {}, items: []};\n"
+            + "    var fn = handlers[req.id];\n"
+            + "    if (typeof fn !== 'function') return JSON.stringify(out);\n"
+            + "    fn({\n"
+            + "      type: req.type,\n"
+            + "      data: req.data,\n"
+            + "      cancel: function () { out.cancelled = true; },\n"
+            + "      put: function (key, value) { out.puts[String(key)] = value; },\n"
+            + "      contribute: function (item) { out.items.push(item); }\n"
+            + "    });\n"
+            + "    return JSON.stringify(out);\n"
+            + "  });\n"
+            + "  define('__vg_action', function (json) {\n"
+            + "    var req = JSON.parse(json);\n"
+            + "    var fn = actions[req.id];\n"
+            + "    if (typeof fn === 'function') fn(req.context);\n"
+            + "    return '';\n"
+            + "  });\n"
+            + "  define('__vg_lifecycle', function (json) {\n"
+            + "    var req = JSON.parse(json);\n"
+            + "    var fn = lifecycleHandlers[req.name];\n"
+            + "    if (typeof fn === 'function') fn(req.arg);\n"
+            + "    return '';\n"
+            + "  });\n"
+            + "  define('__vg_set_settings', function (json) { settings = JSON.parse(json); return ''; });\n"
+            + "})(globalThis);\n";
+}
